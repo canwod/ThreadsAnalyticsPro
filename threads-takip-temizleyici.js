@@ -5,12 +5,20 @@
     BATCH_SIZE: 10,
     BATCH_DELAY: 5000,
     ITEM_DELAY: 800,
-    FETCH_DELAY: 400,
-    FETCH_COUNT: 100,
+    FETCH_PAGE_DELAY: 20000,
+    FETCH_FAIL_DELAY: 300000,
+    FETCH_COUNT: 50,
     PAGE_SIZE: 25,
     MAX_FETCH_PAGES: 500,
-    STALE_PAGE_LIMIT: 3,
+    RATE_LIMIT_RETRY: 3,
   };
+
+  const FOLLOW_NAV_CHAIN = 'BarcelonaNavigationLogger$logNavigationCompleted$1:ig_text_feed_profile:1:button::,BarcelonaNavigationLogger$logNavigationCompleted$1:ig_text_feed_follow_list:2:button::';
+  const GQL_QUERIES = {
+    following: 'BarcelonaFriendshipsFollowingTabRefetchableQuery',
+    followers: 'BarcelonaFriendshipsFollowersTabRefetchableQuery',
+  };
+  const docIdCache = {};
 
   const I18N = {
     tr: {
@@ -26,6 +34,8 @@
       diffTT: 'Fark (T−Tç)', date: 'Tarih',
       loadingTitle: 'Veriler analiz ediliyor', loadingDefault: 'Takipçi ve takip listeleri çekiliyor',
       loadingFollowers: 'Takipçiler yükleniyor...', loadingFollowing: 'Takip edilenler yükleniyor...',
+      loadingFollowingBootstrap: 'Takip listesi açılıyor...',
+      loadingFollowingCapture: 'Takip listesi taranıyor... ({current}/{expected})',
       loadingAnalyze: 'Analiz yapılıyor...', loadingCalc: 'İlişkiler hesaplanıyor',
       loadPageFollowers: '{count} takipçi — sayfa {page}', loadPageFollowing: '{count} takip — sayfa {page}',
       loadFollowersDone: '{count} takipçi tamamlandı',
@@ -77,12 +87,14 @@
       insightHighRatioText: 'Takip/takipçi oranınız {ratio}. Çok fazla kişi takip ediyorsunuz.',
       insightCleanTitle: 'Temiz liste',
       insightCleanText: 'Takip ettiğiniz herkes sizi de takip ediyor.',
+      insightIncompleteFollowingTitle: 'Eksik takip listesi',
+      insightIncompleteFollowingText: 'Profilde {expected} takip görünüyor, {fetched} hesap çekildi. Önce profilinizde "Takip" listesini bir kez açın, sayfayı yenileyip scripti tekrar çalıştırın.',
       listTotal: 'Toplam {n}', listShowing: 'Gösterilen {n}', listVerified: '{n} doğrulanmış',
       listPrivate: '{n} gizli', listSearch: 'Arama: "{q}"',
       emptyResults: 'Bu kategoride sonuç bulunamadı.',
       pagePrev: '← Önceki', pageNext: 'Sonraki →', pageInfo: 'Sayfa {page} / {total} ({records} kayıt)',
       unfollowDone: 'Takipten çıkarıldı — {date}',
-      analysisDone: 'Analiz tamamlandı — {followers} takipçi, {not} takip etmeyen',
+      analysisDone: 'Analiz tamamlandı — {followers} takipçi, {following} takip, {not} takip etmeyen',
       exportDone: '{name} indirildi — {date}',
       bulkProgress: '{done}/{total} tamamlandı — {batch} kişi işleniyor...',
       bulkWait: '{sec}s bekleniyor... ({done}/{total})',
@@ -124,6 +136,8 @@
       diffTT: 'Diff (F−Fo)', date: 'Date',
       loadingTitle: 'Analyzing data', loadingDefault: 'Fetching followers and following lists',
       loadingFollowers: 'Loading followers...', loadingFollowing: 'Loading following...',
+      loadingFollowingBootstrap: 'Opening following list...',
+      loadingFollowingCapture: 'Scanning following list... ({current}/{expected})',
       loadingAnalyze: 'Running analysis...', loadingCalc: 'Calculating relationships',
       loadPageFollowers: '{count} followers — page {page}', loadPageFollowing: '{count} following — page {page}',
       loadFollowersDone: '{count} followers loaded',
@@ -175,12 +189,14 @@
       insightHighRatioText: 'Your following/followers ratio is {ratio}. You follow many accounts.',
       insightCleanTitle: 'Clean list',
       insightCleanText: 'Everyone you follow follows you back.',
+      insightIncompleteFollowingTitle: 'Incomplete following list',
+      insightIncompleteFollowingText: 'Profile shows {expected} following, but only {fetched} were fetched. Open your profile Following list once, refresh, and run the script again.',
       listTotal: 'Total {n}', listShowing: 'Showing {n}', listVerified: '{n} verified',
       listPrivate: '{n} private', listSearch: 'Search: "{q}"',
       emptyResults: 'No results in this category.',
       pagePrev: '← Previous', pageNext: 'Next →', pageInfo: 'Page {page} / {total} ({records} records)',
       unfollowDone: 'Unfollowed — {date}',
-      analysisDone: 'Analysis complete — {followers} followers, {not} not following back',
+      analysisDone: 'Analysis complete — {followers} followers, {following} following, {not} not following back',
       exportDone: '{name} downloaded — {date}',
       bulkProgress: '{done}/{total} done — processing {batch} people...',
       bulkWait: 'Waiting {sec}s... ({done}/{total})',
@@ -240,6 +256,210 @@
     return;
   }
 
+  function pageDelay() {
+    return CONFIG.FETCH_PAGE_DELAY;
+  }
+
+  async function waitAfterApiFail(reason) {
+    const mins = CONFIG.FETCH_FAIL_DELAY / 60000;
+    console.warn(`[Threads Analytics Pro] ${reason} — ${mins} dk bekleniyor (hesap koruması)`);
+    await sleep(CONFIG.FETCH_FAIL_DELAY);
+  }
+
+  function installDocIdSniffer() { /* merged into installNetworkHooks */ }
+
+  const networkCapture = {
+    following: { users: [], seen: new Set(), docId: null, varSample: null },
+    followers: { users: [], seen: new Set(), docId: null, varSample: null },
+  };
+
+  function captureMerge(type, batch) {
+    const cap = networkCapture[type];
+    if (!cap || !batch?.length) return;
+    for (const u of batch) {
+      const id = String(u.pk || u.id);
+      if (!id || cap.seen.has(id)) continue;
+      cap.seen.add(id);
+      cap.users.push(u);
+    }
+  }
+
+  function resolveDocId(type) {
+    const queryName = GQL_QUERIES[type];
+    return docIdCache[queryName]
+      || networkCapture[type]?.docId
+      || findGraphDocId(queryName);
+  }
+
+  function extractDocIdFromHtml(html, queryName) {
+    if (!html || !queryName) return null;
+    const escaped = queryName.replace(/\$/g, '\\$');
+    const patterns = [
+      new RegExp(`${escaped}[\\s\\S]{0,1400}?doc_id["\\s:]*(\\d{10,20})`, 'i'),
+      new RegExp(`doc_id["\\s:]*(\\d{10,20})[\\s\\S]{0,1400}?${escaped}`, 'i'),
+      new RegExp(`"doc_id":"(\\d{10,20})"[\\s\\S]{0,500}?"friendly_name":"${escaped}"`, 'i'),
+      new RegExp(`FollowingTab[\\s\\S]{0,900}?doc_id["\\s:]*(\\d{10,20})`, 'i'),
+    ];
+    for (const pattern of patterns) {
+      const m = html.match(pattern);
+      if (m) return m[1];
+    }
+    return null;
+  }
+
+  async function prefetchFollowingDocId(uname) {
+    const queryName = GQL_QUERIES.following;
+    if (docIdCache[queryName]) return docIdCache[queryName];
+
+    const u = (uname || '').replace(/^@/, '').trim();
+    const paths = [`/@${u}/following`, `/@${u}/`];
+
+    for (const path of paths) {
+      try {
+        const html = await fetch(`${baseUrl}${path}`, { credentials: 'include' }).then(r => r.text());
+        const id = extractDocIdFromHtml(html, queryName);
+        if (id) {
+          docIdCache[queryName] = id;
+          networkCapture.following.docId = id;
+          return id;
+        }
+      } catch (_) {}
+    }
+
+    for (const script of [...document.querySelectorAll('script[src]')].slice(0, 20)) {
+      try {
+        const src = new URL(script.src, location.href);
+        if (!/threads\.(com|net)/.test(src.hostname)) continue;
+        const text = await fetch(script.src, { credentials: 'include' }).then(r => r.text());
+        const id = extractDocIdFromHtml(text, queryName);
+        if (id) {
+          docIdCache[queryName] = id;
+          networkCapture.following.docId = id;
+          return id;
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  function parseGraphqlRequest(raw) {
+    if (!raw) return { docId: null, vars: '', queryName: null };
+    const text = typeof raw === 'string' ? raw : String(raw);
+    let docId = (text.match(/(?:^|&|")doc_id(?:=|":")(\d{10,20})/) || [])[1] || null;
+    let vars = '';
+    const varsMatch = text.match(/(?:^|&)variables=([^&]+)/);
+    if (varsMatch) vars = decodeURIComponent(varsMatch[1]);
+    else {
+      try {
+        const json = JSON.parse(text);
+        docId = docId || json.doc_id || json.docId || null;
+        if (json.variables) vars = typeof json.variables === 'string' ? json.variables : JSON.stringify(json.variables);
+      } catch (_) {}
+    }
+    let queryName = null;
+    for (const qName of Object.values(GQL_QUERIES)) {
+      if (text.includes(qName) || vars.includes(qName)) queryName = qName;
+    }
+    return { docId, vars, queryName };
+  }
+
+  function classifyRequest(url, rawBody) {
+    let reqType = null;
+    if (url.includes('/friendships/')) {
+      reqType = url.includes('/following/') ? 'following' : url.includes('/followers/') ? 'followers' : null;
+    } else if (url.includes('/api/graphql') && rawBody) {
+      const { docId, vars, queryName } = parseGraphqlRequest(rawBody);
+      for (const [type, qName] of Object.entries(GQL_QUERIES)) {
+        if (queryName === qName || rawBody.includes(qName) || vars.includes(qName)) reqType = type;
+      }
+      if (!reqType) {
+        const lower = vars.toLowerCase();
+        if (lower.includes('following')) reqType = 'following';
+        else if (lower.includes('follower')) reqType = 'followers';
+      }
+      if (reqType && docId) {
+        networkCapture[reqType].docId = docId;
+        docIdCache[GQL_QUERIES[reqType]] = docId;
+        try { networkCapture[reqType].varSample = JSON.parse(vars); } catch (_) {}
+      }
+    }
+    return reqType;
+  }
+
+  function handleCapturedResponse(reqType, url, data) {
+    if (!reqType || !data) return;
+    if (url.includes('/friendships/') && data?.users) {
+      captureMerge(reqType, data.users);
+    } else {
+      captureMerge(reqType, parseGraphQLFollowResponse(data).users);
+    }
+  }
+
+  async function withPageVisible(fn) {
+    const overlay = document.getElementById('threads-analytics-pro');
+    const prevDisplay = overlay?.style.display;
+    if (overlay) overlay.style.display = 'none';
+    try {
+      return await fn();
+    } finally {
+      if (overlay) overlay.style.display = prevDisplay || '';
+    }
+  }
+
+  function installNetworkHooks() {
+    if (window.__tapNetworkHooks) return;
+    window.__tapNetworkHooks = true;
+    const nativeFetch = window.fetch.bind(window);
+
+    window.fetch = async (input, init = {}) => {
+      const url = typeof input === 'string' ? input : input?.url || '';
+      const rawBody = init.body instanceof URLSearchParams
+        ? init.body.toString()
+        : init.body instanceof FormData
+          ? null
+          : init.body
+            ? String(init.body)
+            : '';
+      const reqType = classifyRequest(url, rawBody);
+
+      const res = await nativeFetch(input, init);
+
+      try {
+        if (reqType && (url.includes('/api/graphql') || url.includes('/friendships/'))) {
+          res.clone().json().then(data => handleCapturedResponse(reqType, url, data)).catch(() => {});
+        }
+      } catch (_) {}
+
+      return res;
+    };
+
+    const origOpen = XMLHttpRequest.prototype.open;
+    const origSend = XMLHttpRequest.prototype.send;
+
+    XMLHttpRequest.prototype.open = function(method, url, ...rest) {
+      this.__tapUrl = typeof url === 'string' ? url : String(url);
+      return origOpen.call(this, method, url, ...rest);
+    };
+
+    XMLHttpRequest.prototype.send = function(body) {
+      const url = this.__tapUrl || '';
+      const rawBody = body instanceof URLSearchParams ? body.toString() : body ? String(body) : '';
+      const reqType = classifyRequest(url, rawBody);
+      if (reqType) this.__tapType = reqType;
+
+      this.addEventListener('load', function() {
+        try {
+          if (!this.__tapType) return;
+          const data = JSON.parse(this.responseText);
+          handleCapturedResponse(this.__tapType, url, data);
+        } catch (_) {}
+      });
+
+      return origSend.call(this, body);
+    };
+  }
+  installNetworkHooks();
+
   const getAppId = () => {
     const html = document.documentElement.innerHTML;
     const m = html.match(/"APP_ID":"(\d+)"/) || html.match(/"appId":"(\d+)"/);
@@ -252,6 +472,453 @@
     'x-requested-with': 'XMLHttpRequest',
     'x-asbd-id': '359341',
   });
+
+  const listHeaders = () => ({
+    ...headers(),
+    'x-ig-nav-chain': FOLLOW_NAV_CHAIN,
+  });
+
+  function generateRankToken(uid) {
+    const uuid = typeof crypto !== 'undefined' && crypto.randomUUID
+      ? crypto.randomUUID()
+      : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
+          const r = Math.random() * 16 | 0;
+          return (c === 'x' ? r : (r & 3 | 8)).toString(16);
+        });
+    return `${uid}_${uuid}`;
+  }
+
+  function getLsdToken() {
+    const html = document.documentElement.innerHTML;
+    return html.match(/"LSD",\[\],\{"token":"([^"]+)"/)?.[1]
+      || html.match(/name="lsd"\s+value="([^"]+)"/)?.[1]
+      || getCookie('lsd')
+      || '';
+  }
+
+  function findGraphDocId(queryName) {
+    if (docIdCache[queryName]) return docIdCache[queryName];
+
+    const sources = [document.documentElement.innerHTML];
+    document.querySelectorAll('script:not([src])').forEach(s => {
+      const text = s.textContent || '';
+      if (text.includes(queryName) || text.includes('FollowingTab')) sources.push(text);
+    });
+
+    for (const src of sources) {
+      const id = extractDocIdFromHtml(src, queryName);
+      if (id) {
+        docIdCache[queryName] = id;
+        return id;
+      }
+    }
+    return null;
+  }
+
+  async function fetchJsonSafe(url, opts = {}, retry = 0) {
+    const isRestFriendships = url.includes('/friendships/');
+    const failMsg = lang === 'tr'
+      ? `API yanıt vermedi (${url.split('?')[0].slice(-40)})`
+      : `API returned no valid response (${url.split('?')[0].slice(-40)})`;
+
+    try {
+      const res = await fetch(url, opts);
+      if (!res.ok && retry < CONFIG.RATE_LIMIT_RETRY) {
+        await waitAfterApiFail(`${failMsg} [HTTP ${res.status}]`);
+        return fetchJsonSafe(url, opts, retry + 1);
+      }
+      const data = await res.json().catch(() => null);
+      if (data === null && retry < CONFIG.RATE_LIMIT_RETRY) {
+        await waitAfterApiFail(failMsg);
+        return fetchJsonSafe(url, opts, retry + 1);
+      }
+      if (isRestFriendships && data?.status !== 'ok' && retry < CONFIG.RATE_LIMIT_RETRY) {
+        await waitAfterApiFail(failMsg);
+        return fetchJsonSafe(url, opts, retry + 1);
+      }
+      return data;
+    } catch (err) {
+      if (retry < CONFIG.RATE_LIMIT_RETRY) {
+        await waitAfterApiFail(failMsg);
+        return fetchJsonSafe(url, opts, retry + 1);
+      }
+      return null;
+    }
+  }
+
+  function isUserNode(u) {
+    return u && typeof u === 'object' && u.username && (u.pk || u.id);
+  }
+
+  function parseGraphQLFollowResponse(data) {
+    const users = [];
+    let nextCursor = null;
+    let hasNext = false;
+
+    const walk = (node, depth = 0) => {
+      if (!node || depth > 22 || typeof node !== 'object') return;
+
+      if (Array.isArray(node.users) && node.users.some(isUserNode)) {
+        users.push(...node.users.filter(isUserNode));
+      }
+
+      if (Array.isArray(node.edges)) {
+        for (const edge of node.edges) {
+          if (isUserNode(edge?.node)) users.push(edge.node);
+          else if (isUserNode(edge)) users.push(edge);
+        }
+      }
+      if (Array.isArray(node.friendships)) {
+        users.push(...node.friendships.filter(isUserNode));
+      }
+
+      if (Array.isArray(node)) {
+        for (const item of node) {
+          if (isUserNode(item)) users.push(item);
+          else if (isUserNode(item?.node)) users.push(item.node);
+        }
+      }
+
+      const pi = node.page_info || node.pageInfo;
+      if (pi) {
+        if (pi.end_cursor) nextCursor = pi.end_cursor;
+        if (pi.has_next_page !== undefined) hasNext = !!pi.has_next_page;
+        if (pi.hasNextPage !== undefined) hasNext = !!pi.hasNextPage;
+      }
+      if (node.next_max_id) nextCursor = String(node.next_max_id);
+      if (node.has_more !== undefined) hasNext = !!node.has_more;
+
+      if (Array.isArray(node)) node.forEach(v => walk(v, depth + 1));
+      else Object.values(node).forEach(v => walk(v, depth + 1));
+    };
+
+    walk(data);
+    return { users, nextCursor, hasNext };
+  }
+
+  function mergeUsers(seen, all, batch) {
+    let added = 0;
+    for (const u of batch) {
+      const id = String(u.pk || u.id);
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      all.push(u);
+      added++;
+    }
+    return added;
+  }
+
+  async function fetchListRest(type, targetUserId, onProgress, expectedTotal, rankToken) {
+    const seen = new Set();
+    const all = [];
+    let maxId = null;
+    let page = 0;
+    const searchSurface = type === 'followers'
+      ? 'barcelona_followers_graph_page'
+      : 'barcelona_following_graph_page';
+    const typeLabel = type === 'followers' ? t('typeFollowers') : t('typeFollowing');
+
+    while (page < CONFIG.MAX_FETCH_PAGES) {
+      page++;
+      const p = new URLSearchParams({
+        count: String(CONFIG.FETCH_COUNT),
+        rank_token: rankToken,
+        include_user_count: 'true',
+        search_surface: searchSurface,
+      });
+      if (maxId) p.set('max_id', String(maxId));
+
+      const data = await fetchJsonSafe(
+        `${baseUrl}/api/v1/friendships/${targetUserId}/${type}/?${p}`,
+        { credentials: 'include', headers: listHeaders() }
+      );
+
+      if (!data || data.status !== 'ok') {
+        if (all.length > 0) break;
+        throw new Error(t('errFetch', { type, detail: JSON.stringify(data) }));
+      }
+
+      const batch = data.users || [];
+      const added = mergeUsers(seen, all, batch);
+      const expected = data.user_count ?? data.total_count ?? expectedTotal ?? null;
+      onProgress?.({ type, typeLabel, count: all.length, page, added, expected, batchSize: batch.length, method: 'REST' });
+
+      if (expectedTotal && all.length >= expectedTotal) break;
+
+      const nextId = data.next_max_id;
+      if (!nextId) break;
+      if (String(nextId) === String(maxId)) break;
+
+      maxId = nextId;
+      await sleep(pageDelay());
+    }
+
+    return { users: all, pages: page, method: 'REST' };
+  }
+
+  async function openFollowingDialog(uname) {
+    const u = (uname || '').replace(/^@/, '');
+    const targetPath = `/@${u}/following`;
+
+    if (!location.pathname.includes('/following')) {
+      history.pushState({}, '', targetPath);
+      window.dispatchEvent(new PopStateEvent('popstate'));
+      await sleep(2200);
+    }
+
+    const selectors = [
+      `a[href="${targetPath}"]`,
+      `a[href="${targetPath}/"]`,
+      `a[href="/@${u}/following"]`,
+      `a[href="/@${u}/following/"]`,
+    ];
+    for (const sel of selectors) {
+      const el = document.querySelector(sel);
+      if (el) { el.click(); await sleep(1800); return true; }
+    }
+
+    const labels = ['following', 'takip edilen', 'takip'];
+    for (const el of document.querySelectorAll('a, button, [role="link"], [role="button"], span')) {
+      const text = (el.textContent || '').trim().toLowerCase();
+      if (!labels.some(l => text === l || text.startsWith(l + ' '))) continue;
+      el.click();
+      await sleep(1800);
+      return true;
+    }
+
+    for (const el of document.querySelectorAll('a[href*="following"], [role="link"][href*="following"]')) {
+      el.click();
+      await sleep(1800);
+      return true;
+    }
+    return false;
+  }
+
+  function scrapeFollowingModalDom() {
+    const users = [];
+    const seen = new Set();
+    const scopes = document.querySelectorAll('[role="dialog"], [role="presentation"]');
+    const roots = scopes.length ? [...scopes] : [document.body];
+
+    for (const root of roots) {
+      root.querySelectorAll('a[href*="/@"], a[href*="threads.com/@"]').forEach(a => {
+        const href = a.getAttribute('href') || '';
+        const m = href.match(/@([a-zA-Z0-9._]+)/);
+        if (!m) return;
+        const username = m[1];
+        if (seen.has(username)) return;
+        seen.add(username);
+        users.push({
+          pk: a.dataset.userId || a.getAttribute('data-user-id') || username,
+          username,
+          full_name: (a.textContent || '').trim(),
+        });
+      });
+    }
+    return users;
+  }
+
+  function findFollowingScrollEl() {
+    const dialogs = document.querySelectorAll('[role="dialog"], [role="presentation"]');
+    for (const d of dialogs) {
+      const nodes = [d, ...d.querySelectorAll('*')];
+      for (const el of nodes) {
+        if (el.scrollHeight > el.clientHeight + 40) return el;
+      }
+    }
+    return document.scrollingElement || document.documentElement;
+  }
+
+  async function scrollCaptureFollowing(expectedTotal, onProgress, maxMs = 120000) {
+    return withPageVisible(async () => {
+      const cap = networkCapture.following;
+      const start = Date.now();
+      let lastCount = cap.users.length;
+      let stale = 0;
+
+      while (Date.now() - start < maxMs) {
+        captureMerge('following', scrapeFollowingModalDom());
+        const count = cap.users.length;
+        onProgress?.({
+          type: 'following',
+          typeLabel: t('typeFollowing'),
+          count,
+          page: Math.ceil(count / CONFIG.FETCH_COUNT),
+          expected: expectedTotal,
+          method: 'capture',
+        });
+
+        if (expectedTotal && count >= expectedTotal * 0.95) break;
+
+        const el = findFollowingScrollEl();
+        if (el) {
+          el.scrollTop = el.scrollHeight;
+          el.dispatchEvent(new Event('scroll', { bubbles: true }));
+        }
+        await sleep(CONFIG.FETCH_PAGE_DELAY);
+
+        if (cap.users.length === lastCount) {
+          stale++;
+          if (stale >= 10) break;
+        } else {
+          stale = 0;
+          lastCount = cap.users.length;
+        }
+      }
+      return [...cap.users];
+    });
+  }
+
+  async function fetchListGraphQL(type, targetUserId, onProgress, expectedTotal, seedUsers = []) {
+    const queryName = GQL_QUERIES[type];
+    const docId = resolveDocId(type);
+    if (!docId) return { users: seedUsers, pages: 0, method: 'GraphQL-missing-doc' };
+
+    const lsd = getLsdToken();
+    const seen = new Set(seedUsers.map(u => String(u.pk || u.id)));
+    const all = [...seedUsers];
+    let cursor = null;
+    let page = 0;
+    const typeLabel = type === 'followers' ? t('typeFollowers') : t('typeFollowing');
+    let varFormatIdx = 0;
+    const sample = networkCapture[type]?.varSample;
+
+    const buildVars = c => {
+      const base = [
+        { userID: String(targetUserId), first: CONFIG.FETCH_COUNT, ...(c ? { after: c } : {}) },
+        { userID: String(targetUserId), count: CONFIG.FETCH_COUNT, ...(c ? { max_id: c } : {}) },
+        { user_id: String(targetUserId), count: CONFIG.FETCH_COUNT, ...(c ? { max_id: c } : {}) },
+        { userID: String(targetUserId), data: { count: CONFIG.FETCH_COUNT, ...(c ? { max_id: c } : {}) } },
+      ];
+      if (sample && typeof sample === 'object') {
+        const cloned = JSON.parse(JSON.stringify(sample));
+        if ('after' in cloned || 'first' in cloned) {
+          cloned.after = c || null;
+          cloned.first = CONFIG.FETCH_COUNT;
+        } else if ('max_id' in cloned || 'count' in cloned) {
+          cloned.count = CONFIG.FETCH_COUNT;
+          if (c) cloned.max_id = c; else delete cloned.max_id;
+        }
+        base.unshift(cloned);
+      }
+      return base;
+    };
+
+    while (page < CONFIG.MAX_FETCH_PAGES) {
+      page++;
+      let parsed = { users: [], nextCursor: null, hasNext: false };
+      let ok = false;
+      const formats = buildVars(cursor);
+
+      for (let i = 0; i < formats.length; i++) {
+        const variables = formats[(varFormatIdx + i) % formats.length];
+        const body = new URLSearchParams({
+          doc_id: docId,
+          variables: JSON.stringify(variables),
+          fb_api_req_friendly_name: queryName,
+        });
+        if (lsd) body.set('lsd', lsd);
+
+        const data = await fetchJsonSafe(`${baseUrl}/api/graphql`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            ...listHeaders(),
+            'content-type': 'application/x-www-form-urlencoded',
+            'x-fb-friendly-name': queryName,
+            ...(lsd ? { 'x-fb-lsd': lsd } : {}),
+          },
+          body,
+        });
+
+        if (data) {
+          parsed = parseGraphQLFollowResponse(data);
+          if (parsed.users.length > 0 || parsed.nextCursor) {
+            varFormatIdx = (varFormatIdx + i) % formats.length;
+            ok = true;
+            break;
+          }
+        }
+        if (i < formats.length - 1) await sleep(CONFIG.FETCH_PAGE_DELAY);
+      }
+
+      if (!ok) break;
+
+      mergeUsers(seen, all, parsed.users);
+      onProgress?.({
+        type, typeLabel, count: all.length, page, added: parsed.users.length,
+        expected: expectedTotal, batchSize: parsed.users.length, method: 'GraphQL',
+      });
+
+      if (expectedTotal && all.length >= expectedTotal) break;
+      if (!parsed.nextCursor || (parsed.users.length === 0 && !parsed.hasNext)) break;
+      if (String(parsed.nextCursor) === String(cursor)) break;
+
+      cursor = parsed.nextCursor;
+      await sleep(pageDelay());
+    }
+
+    return { users: all, pages: page, method: 'GraphQL' };
+  }
+
+  function pickBestResult(a, b) {
+    return (b?.users?.length || 0) > (a?.users?.length || 0) ? b : a;
+  }
+
+  async function fetchList(type, targetUserId, onProgress, expectedTotal = null, profileUsername = null) {
+    const need = expectedTotal ? expectedTotal * 0.95 : null;
+    const rankToken = generateRankToken(targetUserId);
+    let best = { users: [], pages: 0, method: 'none' };
+
+    if (type === 'following' && profileUsername) {
+      networkCapture.following.users = [];
+      networkCapture.following.seen.clear();
+      onProgress?.({ typeLabel: t('typeFollowing'), count: 0, page: 0, expected: expectedTotal });
+
+      await prefetchFollowingDocId(profileUsername);
+
+      await withPageVisible(async () => {
+        await openFollowingDialog(profileUsername);
+        await sleep(2200);
+      });
+
+      best = pickBestResult(best, {
+        users: [...networkCapture.following.users],
+        pages: 0,
+        method: 'capture-init',
+      });
+    }
+
+    const docId = resolveDocId(type);
+    if (docId) {
+      best = pickBestResult(best, await fetchListGraphQL(type, targetUserId, onProgress, expectedTotal, best.users));
+      if (!need || best.users.length >= need) return best;
+    }
+
+    best = pickBestResult(best, await fetchListRest(type, targetUserId, onProgress, expectedTotal, rankToken));
+    if (!need || best.users.length >= need) return best;
+
+    if (type === 'following' && profileUsername) {
+      console.warn(`[Threads Analytics Pro] following ${best.users.length}/${expectedTotal} — modal taraması...`);
+      const captureMaxMs = Math.max(
+        600000,
+        Math.ceil((expectedTotal || 500) / CONFIG.FETCH_COUNT) * CONFIG.FETCH_PAGE_DELAY * 2
+      );
+      const captured = await scrollCaptureFollowing(expectedTotal, onProgress, captureMaxMs);
+      best = pickBestResult(best, { users: captured, pages: 0, method: 'capture' });
+      if (!need || best.users.length >= need) return best;
+
+      await prefetchFollowingDocId(profileUsername);
+      const docId2 = resolveDocId(type);
+      if (docId2) {
+        best = pickBestResult(best, await fetchListGraphQL(type, targetUserId, onProgress, expectedTotal, best.users));
+      }
+    } else if (docId || resolveDocId(type)) {
+      best = pickBestResult(best, await fetchListGraphQL(type, targetUserId, onProgress, expectedTotal, best.users));
+    }
+
+    return best;
+  }
 
   async function getProfileByUsername(name) {
     const uname = (name || '').replace(/^@/, '').trim();
@@ -272,6 +939,25 @@
     };
   }
 
+  async function getProfileById(id) {
+    try {
+      const res = await fetch(`${baseUrl}/api/v1/users/${id}/info/`, {
+        credentials: 'include', headers: headers(),
+      });
+      const data = await res.json();
+      const u = data?.user;
+      if (!u) return null;
+      return {
+        id: String(u.pk || u.id),
+        username: u.username,
+        fullName: u.full_name || '',
+        followerCount: u.follower_count ?? null,
+        followingCount: u.following_count ?? null,
+      };
+    } catch (_) {}
+    return null;
+  }
+
   async function resolveTargetProfile() {
     const pathMatch = location.pathname.match(/^\/@([^/?#]+)/i);
     const urlUsername = pathMatch?.[1];
@@ -279,26 +965,10 @@
 
     if (urlUsername) {
       profile = await getProfileByUsername(urlUsername);
-    }
-    if (!profile) {
-      try {
-        const html = document.documentElement.innerHTML;
-        const idMatch = html.match(/"viewer"[^}]*"user_id":"(\d+)"/) ||
-          html.match(/"user_id":"(\d+)"/);
-        const unameMatch = html.match(/"username":"([^"]+)"/);
-        if (idMatch) {
-          profile = {
-            id: String(userId),
-            username: unameMatch?.[1] || urlUsername || 'profil',
-            followerCount: null,
-            followingCount: null,
-          };
-          const detailed = await getProfileByUsername(profile.username);
-          if (detailed) profile = { ...profile, ...detailed, id: detailed.id || profile.id };
-        }
-      } catch (_) {}
+      if (profile && profile.id !== String(userId)) profile = null;
     }
 
+    if (!profile) profile = await getProfileById(userId);
     if (!profile) {
       profile = {
         id: String(userId),
@@ -306,99 +976,24 @@
         followerCount: null,
         followingCount: null,
       };
-      const detailed = await getProfileByUsername(profile.username);
-      if (detailed) profile = detailed;
     }
 
-    profile.id = String(profile.id || userId);
-    profile.isOwnProfile = profile.id === String(userId);
+    profile.id = String(userId);
+    profile.isOwnProfile = true;
     return profile;
   }
 
-  async function fetchList(type, targetUserId, onProgress) {
-    const seen = new Set();
-    let all = [];
-    let maxId = null;
-    let page = 0;
-    let stalePages = 0;
-    const searchSurface = type === 'followers'
-      ? 'barcelona_followers_graph_page'
-      : 'barcelona_following_graph_page';
-    const typeLabel = type === 'followers' ? t('typeFollowers') : t('typeFollowing');
-
-    while (page < CONFIG.MAX_FETCH_PAGES) {
-      page++;
-      const p = new URLSearchParams({
-        count: String(CONFIG.FETCH_COUNT),
-        include_user_count: 'true',
-        search_surface: searchSurface,
-      });
-      if (maxId) p.set('max_id', String(maxId));
-
-      const urls = [
-        `${baseUrl}/api/v1/friendships/${targetUserId}/${type}/?${p}`,
-        `https://www.instagram.com/api/v1/friendships/${targetUserId}/${type}/?${p}`,
-      ];
-
-      let data = null;
-      for (const url of urls) {
-        try {
-          const res = await fetch(url, { credentials: 'include', headers: headers() });
-          data = await res.json();
-          if (data?.status === 'ok') break;
-        } catch (_) {}
-      }
-
-      if (!data || data.status !== 'ok') {
-        throw new Error(t('errFetch', { type, detail: JSON.stringify(data) }));
-      }
-
-      const batch = data.users || [];
-      let added = 0;
-      for (const u of batch) {
-        const id = String(u.pk || u.id);
-        if (!id || seen.has(id)) continue;
-        seen.add(id);
-        all.push(u);
-        added++;
-      }
-
-      const expected = data.user_count ?? data.total_count ?? data.count ?? null;
-      onProgress?.({ type, typeLabel, count: all.length, page, added, expected, batchSize: batch.length });
-
-      const nextId = data.next_max_id;
-      if (!nextId || String(nextId) === String(maxId) || batch.length === 0) {
-        stalePages++;
-        if (stalePages >= CONFIG.STALE_PAGE_LIMIT) break;
-      } else {
-        stalePages = 0;
-      }
-
-      if (!nextId) break;
-      maxId = nextId;
-      await sleep(CONFIG.FETCH_DELAY);
-    }
-
-    return { users: all, pages: page };
-  }
-
   async function unfollowUser(id) {
-    const urls = [
-      `${baseUrl}/api/v1/friendships/destroy/${id}/`,
-      `https://i.instagram.com/api/v1/friendships/destroy/${id}/`,
-    ];
-    for (const url of urls) {
-      try {
-        const res = await fetch(url, {
-          method: 'POST',
-          credentials: 'include',
-          headers: { ...headers(), 'content-type': 'application/x-www-form-urlencoded' },
-          body: `container_module=profile&user_id=${id}`,
-        });
-        const data = await res.json();
-        if (data.status === 'ok') return true;
-      } catch (_) {}
-    }
+    try {
+      const res = await fetch(`${baseUrl}/api/v1/friendships/destroy/${id}/`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { ...headers(), 'content-type': 'application/x-www-form-urlencoded' },
+        body: `container_module=profile&user_id=${id}`,
+      });
+      const data = await res.json();
+      if (data.status === 'ok') return true;
+    } catch (_) {}
     return false;
   }
 
@@ -417,27 +1012,30 @@
     };
   }
 
-  function analyzeData(followers, following) {
-    const followerIds = new Set(followers.map(u => u.pk));
-    const followingIds = new Set(following.map(u => u.pk));
+  function analyzeData(followers, following, profileMeta = null) {
+    const userPk = u => String(u.pk || u.id);
+    const followerIds = new Set(followers.map(userPk));
+    const followingIds = new Set(following.map(userPk));
 
     const mutual = [];
     const notFollowingBack = [];
     const fans = [];
 
     for (const u of following) {
+      const pk = userPk(u);
       const enriched = normalizeUser(u, {
-        relationship: followerIds.has(u.pk) ? 'mutual' : 'not_following_back',
-        followsYou: followerIds.has(u.pk),
+        relationship: followerIds.has(pk) ? 'mutual' : 'not_following_back',
+        followsYou: followerIds.has(pk),
         youFollow: true,
         accountType: u.is_verified ? 'verified' : u.is_private ? 'private' : 'public',
       });
-      if (followerIds.has(u.pk)) mutual.push(enriched);
+      if (followerIds.has(pk)) mutual.push(enriched);
       else notFollowingBack.push(enriched);
     }
 
     for (const u of followers) {
-      if (!followingIds.has(u.pk)) {
+      const pk = userPk(u);
+      if (!followingIds.has(pk)) {
         fans.push(normalizeUser(u, {
           relationship: 'fan',
           followsYou: true,
@@ -448,15 +1046,15 @@
     }
 
     const allFollowers = followers.map(u => normalizeUser(u, {
-      relationship: followingIds.has(u.pk) ? 'mutual' : 'fan',
+      relationship: followingIds.has(userPk(u)) ? 'mutual' : 'fan',
       followsYou: true,
-      youFollow: followingIds.has(u.pk),
+      youFollow: followingIds.has(userPk(u)),
       accountType: u.is_verified ? 'verified' : u.is_private ? 'private' : 'public',
     }));
 
     const allFollowing = following.map(u => normalizeUser(u, {
-      relationship: followerIds.has(u.pk) ? 'mutual' : 'not_following_back',
-      followsYou: followerIds.has(u.pk),
+      relationship: followerIds.has(userPk(u)) ? 'mutual' : 'not_following_back',
+      followsYou: followerIds.has(userPk(u)),
       youFollow: true,
       accountType: u.is_verified ? 'verified' : u.is_private ? 'private' : 'public',
     }));
@@ -504,6 +1102,14 @@
     if (stats.fans > stats.notFollowingBack) insights.push({ type: 'info', titleKey: 'insightFanOppTitle', textKey: 'insightFanOppText', params: { count: fmtNum(stats.fans) } });
     if (parseFloat(stats.ratio) > 1.5) insights.push({ type: 'warn', titleKey: 'insightHighRatioTitle', textKey: 'insightHighRatioText', params: { ratio: stats.ratio } });
     if (stats.notFollowingBack === 0 && stats.following > 0) insights.push({ type: 'good', titleKey: 'insightCleanTitle', textKey: 'insightCleanText', params: {} });
+    if (profileMeta?.followingCount && stats.following < profileMeta.followingCount * 0.95) {
+      insights.push({
+        type: 'warn',
+        titleKey: 'insightIncompleteFollowingTitle',
+        textKey: 'insightIncompleteFollowingText',
+        params: { fetched: fmtNum(stats.following), expected: fmtNum(profileMeta.followingCount) },
+      });
+    }
 
     return {
       mutual,
@@ -598,8 +1204,6 @@
   root.id = 'threads-analytics-pro';
   root.innerHTML = `
 <style>
-  @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
-
   #threads-analytics-pro, #threads-analytics-pro * { box-sizing: border-box; margin: 0; padding: 0; }
 
   #threads-analytics-pro {
@@ -624,7 +1228,7 @@
     --ease: cubic-bezier(.4,0,.2,1);
 
     position: fixed; inset: 0; z-index: 2147483647;
-    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
     background: var(--bg); color: var(--text);
     display: flex; flex-direction: column;
     height: 100vh; height: 100dvh;
@@ -1959,29 +2563,34 @@
 
   // ─── Load data ───
   try {
-    setLoading(t('loadingFollowers'), 10, t('loadingDefault'));
-    const followers = await fetchList('followers', ({ count, page }) => {
-      setLoading(t('loadingFollowers'), Math.min(10 + page * 8, 45), t('loadPageFollowers', { count: fmtNum(count), page }));
-    });
+    setLoading(t('loadingFollowers'), 5, t('loadingDefault'));
+    const profileMeta = await resolveTargetProfile();
+    username = profileMeta.username;
 
-    setLoading(t('loadingFollowing'), 50, t('loadFollowersDone', { count: fmtNum(followers.length) }));
-    const following = await fetchList('following', ({ count, page }) => {
-      setLoading(t('loadingFollowing'), Math.min(50 + page * 8, 90), t('loadPageFollowing', { count: fmtNum(count), page }));
-    });
+    const progressText = ({ typeLabel, count, page, expected }) => expected
+      ? t('fetchProgress', { current: fmtNum(count), expected: fmtNum(expected), type: typeLabel })
+      : t('fetchProgressUnknown', { current: fmtNum(count), type: typeLabel, page });
+
+    setLoading(t('loadingFollowers'), 10, `@${username}`);
+    const followersResult = await fetchList('followers', profileMeta.id, ({ typeLabel, count, page, expected }) => {
+      setLoading(t('loadingFollowers'), Math.min(10 + page * 7, 45), progressText({ typeLabel, count, page, expected }));
+    }, profileMeta.followerCount);
+
+    setLoading(t('loadingFollowing'), 50, t('loadFollowersDone', { count: fmtNum(followersResult.users.length) }));
+    setLoading(t('loadingFollowing'), 52, t('loadingFollowingBootstrap'));
+    const followingResult = await fetchList('following', profileMeta.id, ({ typeLabel, count, page, expected, method }) => {
+      const detail = method === 'capture'
+        ? t('loadingFollowingCapture', { current: fmtNum(count), expected: fmtNum(expected || profileMeta.followingCount || count) })
+        : progressText({ typeLabel, count, page, expected });
+      setLoading(t('loadingFollowing'), Math.min(50 + page * 7, 92), detail);
+    }, profileMeta.followingCount, username);
 
     setLoading(t('loadingAnalyze'), 95, t('loadingCalc'));
     await sleep(300);
 
-    analytics = analyzeData(followers, following);
-    username = following[0] ? (document.querySelector('meta[property="og:title"]')?.content?.match(/@(\w+)/)?.[1] || 'canwod') : 'canwod';
-
-    try {
-      const meRes = await fetch(`${baseUrl}/api/v1/users/web_profile_info/?username=${username}`, {
-        credentials: 'include', headers: headers(),
-      });
-      const meData = await meRes.json();
-      if (meData?.data?.user?.username) username = meData.data.user.username;
-    } catch (_) {}
+    const followers = followersResult.users;
+    const following = followingResult.users;
+    analytics = analyzeData(followers, following, profileMeta);
 
     $('tap-subtitle').textContent = `@${username} — ${fmtDate(Date.now())}`;
     $('tap-loading').classList.add('hidden');
@@ -1992,11 +2601,16 @@
     $('tap-auto-btn').disabled = analytics.notFollowingBack.length === 0;
     switchTab('overview');
 
+    const followingStatus = profileMeta.followingCount && following.length < profileMeta.followingCount * 0.95
+      ? t('fetchIncomplete', { fetched: fmtNum(following.length), expected: fmtNum(profileMeta.followingCount), type: t('typeFollowing') })
+      : t('fetchComplete', { n: fmtNum(following.length), type: t('typeFollowing') });
+
     $('tap-footer-status').textContent = t('analysisDone', {
       followers: fmtNum(analytics.stats.followers),
+      following: fmtNum(analytics.stats.following),
       not: fmtNum(analytics.stats.notFollowingBack),
-    });
-    console.log('[Threads Analytics Pro]', analytics);
+    }) + ' · ' + followingStatus;
+    console.log('[Threads Analytics Pro]', { profileMeta, followersPages: followersResult.pages, followingPages: followingResult.pages, analytics });
   } catch (err) {
     $('tap-loading').innerHTML = `
       <div class="tap-loading-card">
